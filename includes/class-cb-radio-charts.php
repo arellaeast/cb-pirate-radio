@@ -9,15 +9,28 @@ defined( 'ABSPATH' ) || exit;
  *  [cb_radio_charts]                          Top 10 shortcode with period toggle
  *
  * Score = upvotes − downvotes inside the window. Ties break on raw upvotes,
- * then most-recent vote. Only status='live', submission_type='track' rows chart.
+ * then most-recent vote. Only status='live', submission_type='track' rows
+ * chart, and only with a POSITIVE net score — a track the listeners are
+ * voting down never appears on a Top 10 (Jacob, 2026-12-22). Downvotes also
+ * cost airplay over time: see apply_vote_weight().
  */
 class CB_Radio_Charts {
 
 	const VOTES_TABLE = 'cb_radio_votes';
 
+	const WEIGHT_HOOK = 'cb_radio_vote_weight';
+
 	public static function init() {
 		add_action( 'rest_api_init', [ __CLASS__, 'routes' ] );
 		add_shortcode( 'cb_radio_charts', [ __CLASS__, 'shortcode' ] );
+		add_action( self::WEIGHT_HOOK, [ __CLASS__, 'apply_vote_weight' ] );
+		self::ensure_weight_scheduled();
+	}
+
+	public static function ensure_weight_scheduled() {
+		if ( ! wp_next_scheduled( self::WEIGHT_HOOK ) ) {
+			wp_schedule_event( time() + 300, 'daily', self::WEIGHT_HOOK );
+		}
 	}
 
 	public static function table() {
@@ -190,6 +203,7 @@ class CB_Radio_Charts {
 			   AND s.status = 'live'
 			   AND s.submission_type = 'track'{$channel_sql}
 			 GROUP BY v.submission_id
+			 HAVING score > 0
 			 ORDER BY score DESC, up DESC, last_vote DESC
 			 LIMIT 10",
 			$since
@@ -231,6 +245,105 @@ class CB_Radio_Charts {
 
 		set_transient( $cache_key, $payload, 5 * MINUTE_IN_SECONDS );
 		return $payload;
+	}
+
+	/**
+	 * Daily vote-weight pass (Jacob, 2026-12-22): a thumbs down has to cost a
+	 * track airplay, not just chart position. Scores are ALL-TIME totals.
+	 *
+	 *  - Net -2 or worse, with at least 2 downvotes: DEMOTE. The track's
+	 *    AzuraCast file moves to the station's lightest everyday playlist
+	 *    (an enabled 'default' playlist with weight 3 or less), so it plays
+	 *    a fraction as often. Genre lists and The Heat sit far above that
+	 *    weight and are never a demotion target.
+	 *  - Net -3 or worse, with at least 3 downvotes: RETIRE. The submission
+	 *    is handed to the queue's 'retiring' flow, which unassigns it from
+	 *    every playlist — out of rotation altogether. The file stays in
+	 *    AzuraCast's library, so a human can bring it back.
+	 *
+	 * Demotion is a one-way ratchet: if a track earns its score back, a
+	 * human re-assigns its playlist in AzuraCast. Nothing here ever touches
+	 * a track with a positive or zero net score.
+	 */
+	public static function apply_vote_weight() {
+		global $wpdb;
+		$votes = self::table();
+		$subs  = CB_Radio_Helpers::table();
+		$rows  = $wpdb->get_results(
+			"SELECT s.id, s.channel_slug, s.azuracast_media_id, s.azuracast_station_id,
+				SUM(v.vote = 1)  AS up,
+				SUM(v.vote = -1) AS down,
+				SUM(v.vote)      AS score
+			 FROM {$votes} v
+			 INNER JOIN {$subs} s ON s.id = v.submission_id
+			 WHERE s.status = 'live' AND s.submission_type = 'track'
+			 GROUP BY v.submission_id
+			 HAVING score <= -2 AND down >= 2"
+		);
+		foreach ( (array) $rows as $r ) {
+			if ( (int) $r->score <= -3 && (int) $r->down >= 3 ) {
+				$wpdb->update( $subs, [
+					'status'       => 'retiring',
+					'review_notes' => sprintf( 'Auto-retired by listener votes: net %d (%d up, %d down).', (int) $r->score, (int) $r->up, (int) $r->down ),
+				], [ 'id' => (int) $r->id ] );
+				continue;
+			}
+			self::demote( $r );
+		}
+	}
+
+	/** Move one live track's AzuraCast file to its station's lightest everyday playlist. */
+	private static function demote( $r ) {
+		$station_id = (int) $r->azuracast_station_id;
+		$media_id   = (string) $r->azuracast_media_id;
+		if ( ! $station_id || '' === $media_id ) {
+			return;
+		}
+		$playlists = CB_Radio_AzuraCast::playlists( $station_id );
+		$files     = CB_Radio_AzuraCast::files( $station_id );
+		if ( is_wp_error( $playlists ) || is_wp_error( $files ) ) {
+			return;
+		}
+		$by_id  = [];
+		$target = null;
+		foreach ( (array) $playlists as $p ) {
+			$by_id[ (int) ( $p['id'] ?? 0 ) ] = $p;
+			if ( empty( $p['is_enabled'] ) || ( $p['type'] ?? '' ) !== 'default' ) {
+				continue;
+			}
+			$w = (int) ( $p['weight'] ?? 0 );
+			if ( $w > 3 ) {
+				continue;
+			}
+			if ( null === $target || $w < (int) $target['weight'] ) {
+				$target = $p;
+			}
+		}
+		if ( ! $target ) {
+			return; // Nowhere lighter to send it on this station.
+		}
+		foreach ( (array) $files as $f ) {
+			if ( (string) ( $f['id'] ?? '' ) !== $media_id ) {
+				continue;
+			}
+			$current = [];
+			foreach ( (array) ( $f['playlists'] ?? [] ) as $p ) {
+				$current[] = (int) ( $p['id'] ?? 0 );
+			}
+			if ( [ (int) $target['id'] ] === $current ) {
+				return; // Already demoted.
+			}
+			$heavier = false;
+			foreach ( $current as $pid ) {
+				if ( isset( $by_id[ $pid ] ) && (int) ( $by_id[ $pid ]['weight'] ?? 0 ) > (int) $target['weight'] ) {
+					$heavier = true;
+				}
+			}
+			if ( $heavier ) {
+				CB_Radio_AzuraCast::set_playlists( $station_id, $media_id, [ (int) $target['id'] ] );
+			}
+			return;
+		}
 	}
 
 	private static function demo_chart() {

@@ -99,6 +99,13 @@ class CB_Radio_AzuraCast {
 		return self::request( 'PUT', "station/{$station_id}/files/{$file_id}", $body );
 	}
 
+	/** Set a file's playlist assignment to exactly the given playlist IDs. */
+	public static function set_playlists( $station_id, $file_id, $playlist_ids ) {
+		return self::request( 'PUT', "station/{$station_id}/files/{$file_id}", [
+			'playlists' => array_map( 'intval', (array) $playlist_ids ),
+		] );
+	}
+
 	/**
 	 * Take a file out of rotation WITHOUT deleting it from AzuraCast — clears
 	 * its playlist assignment(s) so AutoDJ stops picking it up, but the media
