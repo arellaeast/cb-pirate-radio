@@ -38,6 +38,66 @@ class CB_Radio_Artists {
 		return $q ? $q[0] : null;
 	}
 
+	/** Lowercase, punctuation-free, single-spaced name for duplicate checks. */
+	public static function normalize_name( $name ) {
+		$n = mb_strtolower( (string) $name );
+		$n = preg_replace( '/[^\p{L}\p{N}]+/u', ' ', $n );
+		return trim( (string) preg_replace( '/\s+/', ' ', (string) $n ) );
+	}
+
+	/**
+	 * ID of an existing UNCLAIMED artist profile with this name, or 0.
+	 *
+	 * Unclaimed = cb_user_id 0 or unset, so a guest submission can never
+	 * land on a profile a registered artist owns. When duplicates already
+	 * exist, the profile with the most submissions wins (ties: lowest ID),
+	 * so new submissions pile onto the most established page instead of
+	 * spawning yet another copy.
+	 */
+	public static function find_unclaimed_by_name( $name ) {
+		$norm = self::normalize_name( $name );
+		if ( '' === $norm ) {
+			return 0;
+		}
+		$posts = get_posts( [
+			'post_type'      => 'cb_artist',
+			'posts_per_page' => -1,
+			'post_status'    => [ 'publish', 'pending', 'draft' ],
+			'meta_query'     => [
+				'relation' => 'OR',
+				[ 'key' => 'cb_user_id', 'value' => 0, 'compare' => '=', 'type' => 'NUMERIC' ],
+				[ 'key' => 'cb_user_id', 'compare' => 'NOT EXISTS' ],
+			],
+		] );
+		$matches = [];
+		foreach ( (array) $posts as $p ) {
+			if ( self::normalize_name( $p->post_title ) === $norm ) {
+				$matches[] = (int) $p->ID;
+			}
+		}
+		if ( ! $matches ) {
+			return 0;
+		}
+		if ( 1 === count( $matches ) ) {
+			return $matches[0];
+		}
+		global $wpdb;
+		$table      = CB_Radio_Helpers::table();
+		$best       = $matches[0];
+		$best_count = -1;
+		foreach ( $matches as $id ) {
+			$count = (int) $wpdb->get_var( $wpdb->prepare(
+				'SELECT COUNT(*) FROM ' . $table . ' WHERE artist_post_id = %d',
+				$id
+			) );
+			if ( $count > $best_count || ( $count === $best_count && $id < $best ) ) {
+				$best       = $id;
+				$best_count = $count;
+			}
+		}
+		return $best;
+	}
+
 	/** Create a minimal artist profile from the submission form. */
 	public static function create( $user_id, $name, $bio, $links = [], $hood = '' ) {
 		$post_id = wp_insert_post( [

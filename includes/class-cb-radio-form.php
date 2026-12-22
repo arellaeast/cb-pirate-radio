@@ -101,15 +101,22 @@ class CB_Radio_Form {
 				$fail( __( 'Artist name is required.', 'cb-radio' ) );
 			}
 			$links = array_filter( array_map( 'trim', explode( "\n", wp_unslash( $_POST['artist_links'] ?? '' ) ) ) );
-			$artist_id = CB_Radio_Artists::create(
-				$user_id,
-				$name,
-				wp_unslash( $_POST['artist_bio'] ?? '' ),
-				$links,
-				wp_unslash( $_POST['artist_hood'] ?? '' )
-			);
-			if ( is_wp_error( $artist_id ) ) {
-				$fail( $artist_id->get_error_message() );
+			// Guests used to get a brand-new profile on every visit, so one
+			// artist piled up duplicate pages (Chris No Cap ended up with
+			// four). Reuse an existing unclaimed profile with the same name
+			// first; only create when there is nothing to reuse.
+			$artist_id = $user_id ? 0 : CB_Radio_Artists::find_unclaimed_by_name( $name );
+			if ( ! $artist_id ) {
+				$artist_id = CB_Radio_Artists::create(
+					$user_id,
+					$name,
+					wp_unslash( $_POST['artist_bio'] ?? '' ),
+					$links,
+					wp_unslash( $_POST['artist_hood'] ?? '' )
+				);
+				if ( is_wp_error( $artist_id ) ) {
+					$fail( $artist_id->get_error_message() );
+				}
 			}
 		} else {
 			$artist_id = $artist->ID;
