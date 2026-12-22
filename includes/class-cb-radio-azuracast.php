@@ -11,9 +11,15 @@ defined( 'ABSPATH' ) || exit;
  * exact-version API docs at {your-azuracast-url}/api/, worth checking if a
  * call here ever comes back with an unexpected shape on your version):
  *   POST   /api/station/{id}/files            upload (JSON: path + base64 file)
- *   PUT    /api/station/{id}/files/{file_id}   update metadata / playlists
- *   DELETE /api/station/{id}/files/{file_id}   remove
+ *   PUT    /api/station/{id}/file/{file_id}    update metadata / playlists
+ *   DELETE /api/station/{id}/file/{file_id}    remove
  *   GET    /api/stations                       connectivity/auth check
+ *
+ * Item routes are SINGULAR /file/{id} on this AzuraCast version (checked
+ * against the install's own /api/openapi.yml, 2026-12-22). The plural
+ * /files/{id} form returns HTTP 405, which silently broke update_metadata,
+ * unassign_playlists (the whole 'retiring' flow) and set_playlists until
+ * v0.13.11; update_file_artist had the singular form all along.
  */
 class CB_Radio_AzuraCast {
 
@@ -96,12 +102,12 @@ class CB_Radio_AzuraCast {
 		if ( $playlist_id ) {
 			$body['playlists'] = [ (int) $playlist_id ];
 		}
-		return self::request( 'PUT', "station/{$station_id}/files/{$file_id}", $body );
+		return self::request( 'PUT', "station/{$station_id}/file/{$file_id}", $body );
 	}
 
 	/** Set a file's playlist assignment to exactly the given playlist IDs. */
 	public static function set_playlists( $station_id, $file_id, $playlist_ids ) {
-		return self::request( 'PUT', "station/{$station_id}/files/{$file_id}", [
+		return self::request( 'PUT', "station/{$station_id}/file/{$file_id}", [
 			'playlists' => array_map( 'intval', (array) $playlist_ids ),
 		] );
 	}
@@ -115,7 +121,7 @@ class CB_Radio_AzuraCast {
 	 * destroying something by mistake.
 	 */
 	public static function unassign_playlists( $station_id, $file_id ) {
-		return self::request( 'PUT', "station/{$station_id}/files/{$file_id}", [
+		return self::request( 'PUT', "station/{$station_id}/file/{$file_id}", [
 			'playlists' => [],
 		] );
 	}
@@ -127,7 +133,7 @@ class CB_Radio_AzuraCast {
 	 * action, since some self-hosters will want real storage cleanup.
 	 */
 	public static function delete( $station_id, $file_id ) {
-		return self::request( 'DELETE', "station/{$station_id}/files/{$file_id}" );
+		return self::request( 'DELETE', "station/{$station_id}/file/{$file_id}" );
 	}
 
 	/**
