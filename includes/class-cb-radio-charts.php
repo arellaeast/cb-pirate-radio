@@ -249,60 +249,116 @@ class CB_Radio_Charts {
 
 	/**
 	 * Daily vote-weight pass (Jacob, 2026-12-22): a thumbs down has to cost a
-	 * track airplay, not just chart position. Scores are ALL-TIME totals.
+	 * track airplay, not just chart position — and a track that earns its
+	 * score back has to win its airplay back too. The design, v2:
 	 *
-	 *  - Net -2 or worse, with at least 2 downvotes: DEMOTE. The track's
-	 *    AzuraCast file moves to the station's lightest everyday playlist
-	 *    (an enabled 'default' playlist with weight 3 or less), so it plays
-	 *    a fraction as often. Genre lists and The Heat sit far above that
-	 *    weight and are never a demotion target.
-	 *  - Net -3 or worse, with at least 3 downvotes: RETIRE. The submission
-	 *    is handed to the queue's 'retiring' flow, which unassigns it from
-	 *    every playlist — out of rotation altogether. The file stays in
-	 *    AzuraCast's library, so a human can bring it back.
+	 *  - WINDOWED: only votes from the last 30 days count. Old downvotes
+	 *    age out, so no track is haunted forever and recovery is always
+	 *    possible on new votes alone.
+	 *  - VOLUME FLOORS: a handful of votes can never move a track. Demotion
+	 *    needs at least 5 votes in the window; retirement needs at least 10.
+	 *  - DEMOTE at net -3 or worse: the track's AzuraCast file moves to the
+	 *    station's lightest everyday playlist (an enabled 'default' playlist
+	 *    with weight 3 or less), so it plays a fraction as often. Genre
+	 *    lists and The Heat sit far above that weight, never a target.
+	 *  - RESTORE at net 0 or better: a demoted track automatically returns
+	 *    to the playlist(s) it was demoted from (saved at demotion time).
+	 *    The gap between -3 and 0 is deliberate hysteresis, so a track near
+	 *    the line does not flap in and out day to day. If a human has moved
+	 *    the file somewhere else in the meantime, the human wins and the
+	 *    saved demotion is simply forgotten.
+	 *  - RETIRE at net -8 or worse, with downvotes in the majority: the
+	 *    submission is handed to the queue's 'retiring' flow, which
+	 *    unassigns it from every playlist — out of rotation altogether.
+	 *    The file stays in AzuraCast's library, so a human can bring it
+	 *    back. Retirement stays a high bar on purpose (Jacob: "3 strikes
+	 *    is rough").
 	 *
-	 * Demotion is a one-way ratchet: if a track earns its score back, a
-	 * human re-assigns its playlist in AzuraCast. Nothing here ever touches
-	 * a track with a positive or zero net score.
+	 * State lives in the cb_radio_vote_tiers option:
+	 * submission_id => [ 'playlists' => [ids], 'station_id' => n ].
 	 */
 	public static function apply_vote_weight() {
 		global $wpdb;
 		$votes = self::table();
 		$subs  = CB_Radio_Helpers::table();
-		$rows  = $wpdb->get_results(
+		$since = gmdate( 'Y-m-d H:i:s', time() - 30 * DAY_IN_SECONDS );
+		$rows  = $wpdb->get_results( $wpdb->prepare(
 			"SELECT s.id, s.channel_slug, s.azuracast_media_id, s.azuracast_station_id,
 				SUM(v.vote = 1)  AS up,
 				SUM(v.vote = -1) AS down,
-				SUM(v.vote)      AS score
+				SUM(v.vote)      AS score,
+				COUNT(*)         AS total
 			 FROM {$votes} v
 			 INNER JOIN {$subs} s ON s.id = v.submission_id
 			 WHERE s.status = 'live' AND s.submission_type = 'track'
-			 GROUP BY v.submission_id
-			 HAVING score <= -2 AND down >= 2"
-		);
+			   AND v.voted_at >= %s
+			 GROUP BY v.submission_id",
+			$since
+		) );
+		$tiers = get_option( 'cb_radio_vote_tiers', [] );
+		if ( ! is_array( $tiers ) ) {
+			$tiers = [];
+		}
+		$seen = [];
 		foreach ( (array) $rows as $r ) {
-			if ( (int) $r->score <= -3 && (int) $r->down >= 3 ) {
+			$id    = (int) $r->id;
+			$seen[ $id ] = true;
+			$score = (int) $r->score;
+			$down  = (int) $r->down;
+			$total = (int) $r->total;
+			if ( $score <= -8 && $total >= 10 && $down > (int) $r->up ) {
 				$wpdb->update( $subs, [
 					'status'       => 'retiring',
-					'review_notes' => sprintf( 'Auto-retired by listener votes: net %d (%d up, %d down).', (int) $r->score, (int) $r->up, (int) $r->down ),
-				], [ 'id' => (int) $r->id ] );
+					'review_notes' => sprintf( 'Auto-retired by listener votes (30-day): net %d (%d up, %d down).', $score, (int) $r->up, $down ),
+				], [ 'id' => $id ] );
+				unset( $tiers[ $id ] );
 				continue;
 			}
-			self::demote( $r );
+			if ( ! isset( $tiers[ $id ] ) && $score <= -3 && $total >= 5 ) {
+				$saved = self::demote( $r );
+				if ( $saved ) {
+					$tiers[ $id ] = $saved;
+				}
+				continue;
+			}
+			if ( isset( $tiers[ $id ] ) && $score >= 0 ) {
+				self::restore( $r, $tiers[ $id ] );
+				unset( $tiers[ $id ] );
+			}
 		}
+		// A demoted track with NO votes left in the window has a clean slate:
+		// its 30-day score is 0, which meets the restore bar.
+		foreach ( array_keys( $tiers ) as $id ) {
+			if ( isset( $seen[ $id ] ) ) {
+				continue;
+			}
+			$row = $wpdb->get_row( $wpdb->prepare(
+				"SELECT id, channel_slug, azuracast_media_id, azuracast_station_id FROM {$subs} WHERE id = %d AND status = 'live'",
+				(int) $id
+			) );
+			if ( $row ) {
+				self::restore( $row, $tiers[ $id ] );
+			}
+			unset( $tiers[ $id ] );
+		}
+		update_option( 'cb_radio_vote_tiers', $tiers, false );
 	}
 
-	/** Move one live track's AzuraCast file to its station's lightest everyday playlist. */
+	/**
+	 * Move one live track's AzuraCast file to its station's lightest
+	 * everyday playlist. Returns the saved state (original playlists +
+	 * station) for a later restore, or null when nothing was moved.
+	 */
 	private static function demote( $r ) {
 		$station_id = (int) $r->azuracast_station_id;
 		$media_id   = (string) $r->azuracast_media_id;
 		if ( ! $station_id || '' === $media_id ) {
-			return;
+			return null;
 		}
 		$playlists = CB_Radio_AzuraCast::playlists( $station_id );
 		$files     = CB_Radio_AzuraCast::files( $station_id );
 		if ( is_wp_error( $playlists ) || is_wp_error( $files ) ) {
-			return;
+			return null;
 		}
 		$by_id  = [];
 		$target = null;
@@ -320,7 +376,7 @@ class CB_Radio_Charts {
 			}
 		}
 		if ( ! $target ) {
-			return; // Nowhere lighter to send it on this station.
+			return null; // Nowhere lighter to send it on this station.
 		}
 		foreach ( (array) $files as $f ) {
 			if ( (string) ( $f['id'] ?? '' ) !== $media_id ) {
@@ -331,7 +387,7 @@ class CB_Radio_Charts {
 				$current[] = (int) ( $p['id'] ?? 0 );
 			}
 			if ( [ (int) $target['id'] ] === $current ) {
-				return; // Already demoted.
+				return null; // Already in the lightest playlist; nothing to save.
 			}
 			$heavier = false;
 			foreach ( $current as $pid ) {
@@ -339,8 +395,43 @@ class CB_Radio_Charts {
 					$heavier = true;
 				}
 			}
-			if ( $heavier ) {
-				CB_Radio_AzuraCast::set_playlists( $station_id, $media_id, [ (int) $target['id'] ] );
+			if ( ! $heavier ) {
+				return null;
+			}
+			$res = CB_Radio_AzuraCast::set_playlists( $station_id, $media_id, [ (int) $target['id'] ] );
+			if ( is_wp_error( $res ) ) {
+				return null;
+			}
+			return [ 'playlists' => $current, 'station_id' => $station_id, 'target' => (int) $target['id'] ];
+		}
+		return null;
+	}
+
+	/**
+	 * Put a demoted track back where it was demoted from — but only if the
+	 * file is still sitting in the demotion playlist. If a human moved it
+	 * somewhere else since, their placement wins and we do nothing.
+	 */
+	private static function restore( $r, $saved ) {
+		$station_id = (int) $r->azuracast_station_id;
+		$media_id   = (string) $r->azuracast_media_id;
+		if ( ! $station_id || '' === $media_id || empty( $saved['playlists'] ) ) {
+			return;
+		}
+		$files = CB_Radio_AzuraCast::files( $station_id );
+		if ( is_wp_error( $files ) ) {
+			return;
+		}
+		foreach ( (array) $files as $f ) {
+			if ( (string) ( $f['id'] ?? '' ) !== $media_id ) {
+				continue;
+			}
+			$current = [];
+			foreach ( (array) ( $f['playlists'] ?? [] ) as $p ) {
+				$current[] = (int) ( $p['id'] ?? 0 );
+			}
+			if ( [ (int) ( $saved['target'] ?? 0 ) ] === $current ) {
+				CB_Radio_AzuraCast::set_playlists( $station_id, $media_id, array_map( 'intval', (array) $saved['playlists'] ) );
 			}
 			return;
 		}
