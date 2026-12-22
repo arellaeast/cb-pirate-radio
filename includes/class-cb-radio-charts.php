@@ -193,6 +193,7 @@ class CB_Radio_Charts {
 
 		$rows = $wpdb->get_results( $wpdb->prepare(
 			"SELECT s.id, s.track_title, s.channel_slug, s.artist_post_id, s.art_attachment_id,
+				s.azuracast_media_id, s.azuracast_station_id,
 				SUM(v.vote = 1)  AS up,
 				SUM(v.vote = -1) AS down,
 				SUM(v.vote)      AS score,
@@ -224,6 +225,7 @@ class CB_Radio_Charts {
 				'score'   => (int) $r->score,
 			];
 		}
+		self::fill_azuracast_art( $entries, $rows );
 
 		// ---- PLACEHOLDER MODE ----
 		// No real votes yet: demo chart so the page is viewable end-to-end.
@@ -245,6 +247,42 @@ class CB_Radio_Charts {
 
 		set_transient( $cache_key, $payload, 5 * MINUTE_IN_SECONDS );
 		return $payload;
+	}
+
+	/**
+	 * Album art for chart entries (Jacob, 2026-12-22: "The top 10 isn't
+	 * using the album images"). Seeded tracks carry NO WordPress attachment
+	 * art (0 of 1,430 live rows had art_attachment_id set), so the chart
+	 * rendered the placeholder flag for everyone. The art lives in
+	 * AzuraCast: each media record carries a public art URL. Fill any entry
+	 * still missing art from its AzuraCast file, one files() call per
+	 * station involved; the chart response is transient-cached, so this
+	 * cost is paid at most once per cache window.
+	 */
+	private static function fill_azuracast_art( &$entries, $rows ) {
+		$want = []; // station_id => [ media_id => entry index ]
+		foreach ( $entries as $i => $e ) {
+			if ( '' !== $e['art'] ) {
+				continue;
+			}
+			$r = $rows[ $i ] ?? null;
+			if ( ! $r || empty( $r->azuracast_media_id ) || empty( $r->azuracast_station_id ) ) {
+				continue;
+			}
+			$want[ (int) $r->azuracast_station_id ][ (string) $r->azuracast_media_id ] = $i;
+		}
+		foreach ( $want as $station_id => $media_map ) {
+			$files = CB_Radio_AzuraCast::files( $station_id );
+			if ( is_wp_error( $files ) ) {
+				continue;
+			}
+			foreach ( (array) $files as $f ) {
+				$mid = (string) ( $f['id'] ?? '' );
+				if ( isset( $media_map[ $mid ] ) && ! empty( $f['art'] ) ) {
+					$entries[ $media_map[ $mid ] ]['art'] = (string) $f['art'];
+				}
+			}
+		}
 	}
 
 	/**
