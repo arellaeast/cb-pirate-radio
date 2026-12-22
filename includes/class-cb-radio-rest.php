@@ -77,26 +77,34 @@ class CB_Radio_Rest {
 			'artist'     => null,
 		];
 
-		// Resolve the playing track back to a submission row, purely by exact
-		// title+artist match against our own 'live' rows. No AzuraCast-side
-		// setup (custom fields, matching IDs) required — the title/artist we
-		// matched on is exactly what we told AzuraCast to set during upload,
-		// so it's always in sync by construction.
+		// Resolve the playing track back to a submission row by title+artist
+		// match against our own 'live' rows. The match is NORMALIZED —
+		// lowercase, whitespace runs collapsed — never a raw string compare:
+		// sanitize_text_field() collapses double spaces, so an exact match
+		// silently failed (voting disabled) on titles like
+		// "Freshman Jeff x Carl Money Moss  - sa7urn" (Jacob, 2026-12-22).
 		global $wpdb;
 		$submission_id = 0;
 		if ( ! empty( $song['title'] ) ) {
-			$submission_id = (int) $wpdb->get_var( $wpdb->prepare(
-				"SELECT s.id FROM " . CB_Radio_Helpers::table() . " s
+			$want_title  = self::normalize_match( (string) $song['title'] );
+			$want_artist = self::normalize_match( (string) ( $song['artist'] ?? '' ) );
+			$rows        = $wpdb->get_results( $wpdb->prepare(
+				"SELECT s.id, s.track_title, p.post_title AS artist_name FROM " . CB_Radio_Helpers::table() . " s
 				 LEFT JOIN {$wpdb->posts} p ON p.ID = s.artist_post_id
 				 WHERE s.status = 'live' AND s.channel_slug = %s
-				   AND s.track_title = %s
-				   AND ( p.post_title = %s OR %s = '' )
-				 ORDER BY s.reviewed_at DESC LIMIT 1",
-				$slug,
-				sanitize_text_field( $song['title'] ),
-				sanitize_text_field( $song['artist'] ?? '' ),
-				sanitize_text_field( $song['artist'] ?? '' )
+				 ORDER BY s.reviewed_at DESC",
+				$slug
 			) );
+			foreach ( (array) $rows as $r ) {
+				if ( self::normalize_match( (string) $r->track_title ) !== $want_title ) {
+					continue;
+				}
+				if ( '' !== $want_artist && self::normalize_match( (string) $r->artist_name ) !== $want_artist ) {
+					continue;
+				}
+				$submission_id = (int) $r->id;
+				break;
+			}
 		}
 		if ( $submission_id ) {
 			$row = CB_Radio_Helpers::get_submission( $submission_id );
@@ -113,6 +121,12 @@ class CB_Radio_Rest {
 
 		set_transient( $cache_key, $payload, 12 );
 		return $payload;
+	}
+
+	/** Lowercase + collapse every whitespace run to one space + trim. */
+	private static function normalize_match( $s ) {
+		$s = preg_replace( '/\s+/u', ' ', (string) $s );
+		return mb_strtolower( trim( (string) $s ) );
 	}
 
 	/** Demo now-playing data so the dial renders before AzuraCast exists. */
